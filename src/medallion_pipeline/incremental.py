@@ -183,11 +183,16 @@ def merge_silver(
         existing.products, bronze["products"], new_batches, "product_id", validate_products
     )
 
+    # The merged dimensions and the order IDs to re-evaluate feed every join below. Each use would
+    # copy their whole lineage into the plan, so they are materialized once: the plans of the
+    # merged orders stay close to a plain merge instead of growing several times larger.
+    customers, products = customers.localCheckpoint(), products.localCheckpoint()
+
     # Every Bronze version of an order to re-evaluate is cleaned again, so the newest one wins
     # exactly as in a full rebuild. Their earlier Silver rows and quarantine rows are replaced.
     reevaluate = orders_to_reevaluate(
         existing, customers, products, vanished_customers, vanished_products, new_batches
-    )
+    ).localCheckpoint()
     reevaluate_bronze = _versions_from_other_batches(
         bronze["orders"], "order_id", reevaluate, new_batches
     )

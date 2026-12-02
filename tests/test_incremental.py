@@ -1,10 +1,11 @@
 import json
 import shutil
 from datetime import datetime
+from functools import reduce
 from pathlib import Path
 
 import pytest
-from pyspark.sql import SparkSession
+from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
 from conftest import bronze_frame
@@ -251,4 +252,109 @@ def test_late_customer_makes_newer_order_version_win(spark: SparkSession) -> Non
     assert [(r["customer_id"], r["status"]) for r in merged.orders.collect()] == [("C2", "shipped")]
     assert [r["quantity"] for r in merged.order_items.collect()] == [5]
     assert merged.quarantine["orders"].count() == 0
+    assert _silver_rows(merged) == _silver_rows(build_silver(bronze))
+
+
+def test_replay_that_drops_records_matches_full_rebuild(spark: SparkSession) -> None:
+    # Batch 2 is merged, batch 3 builds on it, then batch 2 is delivered again without most of
+    # its records. A full rebuild of the final Bronze is the reference for every table.
+    ts1, ts2 = "2025-03-01T10:00:00Z", "2025-03-02T10:00:00Z"
+    batch_1 = {
+        "customers": bronze_frame(
+            spark,
+            CUSTOMER_COLUMNS,
+            [("C1", "N", "c1@example.com", "cr", ts1), ("C2", "M", "c2@example.com", "cr", ts1)],
+        ),
+        "products": bronze_frame(
+            spark,
+            PRODUCT_COLUMNS,
+            [("P1", "N", "Home", "1.00", ts1), ("P2", "M", "Toys", "2.0", ts1)],
+        ),
+        "orders": _orders(
+            spark,
+            [("O1", "C1", "placed", ts1, ITEMS, None), ("O2", "C2", "placed", ts1, ITEMS, None)],
+        ),
+    }
+    batch_2 = {
+        # C1 gets a newer email; C3 and P3 are new.
+        "customers": _in_batch(
+            bronze_frame(
+                spark,
+                CUSTOMER_COLUMNS,
+                [
+                    ("C1", "N", "new@example.com", "cr", ts2),
+                    ("C3", "K", "c3@example.com", "cr", ts2),
+                ],
+            ),
+            "batch-2",
+            2,
+        ),
+        "products": _in_batch(
+            bronze_frame(spark, PRODUCT_COLUMNS, [("P3", "K", "Home", "3.00", ts2)]), "batch-2", 2
+        ),
+        # O1 is re-delivered with only bad lines (so it leaves Silver); O4 is new.
+        "orders": _in_batch(
+            _orders(
+                spark,
+                [
+                    ("O1", "C1", "placed", ts2, [("P1", "0", "1.00")], None),
+                    ("O4", "C1", "placed", ts2, ITEMS, None),
+                ],
+            ),
+            "batch-2",
+            2,
+        ),
+    }
+    batch_3 = {
+        "customers": _in_batch(batch_1["customers"].limit(0), "batch-3", 3),
+        "products": _in_batch(batch_1["products"].limit(0), "batch-3", 3),
+        # O5 depends on customer C3, O6 has its only line on product P3.
+        "orders": _in_batch(
+            _orders(
+                spark,
+                [
+                    ("O5", "C3", "placed", ts2, ITEMS, None),
+                    ("O6", "C2", "placed", ts2, [("P3", "1", "3.00")], None),
+                ],
+            ),
+            "batch-3",
+            3,
+        ),
+    }
+    # The replay of batch 2 only keeps O2 re-delivered as shipped.
+    replay_2 = {
+        "customers": _in_batch(batch_1["customers"].limit(0), "batch-2", 4),
+        "products": _in_batch(batch_1["products"].limit(0), "batch-2", 4),
+        "orders": _in_batch(
+            _orders(spark, [("O2", "C2", "shipped", ts2, ITEMS, None)]), "batch-2", 4
+        ),
+    }
+
+    def union(*batches: dict) -> dict:
+        return {n: reduce(DataFrame.unionByName, [b[n] for b in batches]) for n in batches[0]}
+
+    after_2 = _materialize(
+        merge_silver(build_silver(batch_1), union(batch_1, batch_2), {"batch-2"})
+    )
+    after_3 = _materialize(merge_silver(after_2, union(batch_1, batch_2, batch_3), {"batch-3"}))
+    assert sorted(r["order_id"] for r in after_3.orders.collect()) == ["O2", "O4", "O5", "O6"]
+
+    bronze = union(batch_1, replay_2, batch_3)
+    merged = merge_silver(after_3, bronze, {"batch-2"})
+
+    # C1 falls back to its batch-1 version; C3 and P3 are gone.
+    assert sorted((r["customer_id"], r["email"]) for r in merged.customers.collect()) == [
+        ("C1", "c1@example.com"),
+        ("C2", "c2@example.com"),
+    ]
+    assert sorted(r["product_id"] for r in merged.products.collect()) == ["P1", "P2"]
+    # O1 falls back to its valid batch-1 version, O4 is gone, O2 is the replayed version, and
+    # the orders that depended on C3 or P3 are quarantined.
+    assert sorted((r["order_id"], r["status"]) for r in merged.orders.collect()) == [
+        ("O1", "placed"),
+        ("O2", "shipped"),
+    ]
+    assert sorted(
+        (r["order_id"], r[REJECTION_REASONS]) for r in merged.quarantine["orders"].collect()
+    ) == [("O5", ["known_customer"]), ("O6", ["has_valid_items"])]
     assert _silver_rows(merged) == _silver_rows(build_silver(bronze))

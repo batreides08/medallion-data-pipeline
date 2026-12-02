@@ -45,7 +45,9 @@ Design decisions and the data model are in [docs/architecture.md](docs/architect
   only batches missing from a watermark file (`state/watermark.json`) are cleaned and merged into
   Silver; a test checks the result equals a full rebuild. Orders quarantined because their
   customer or product had not arrived yet are re-evaluated once it does, so late-arriving
-  dimensions are not lost in incremental mode.
+  dimensions are not lost in incremental mode. Replaying a batch that no longer contains a record
+  removes it too: the record falls back to its version from another batch, or leaves Silver, and
+  orders that depended on it are re-evaluated.
 - **Column contracts on raw files.** Spark maps CSV columns to a schema by position and only
   logs a warning when the header disagrees, so a delivery with reordered columns would silently put
   emails in `full_name`. Bronze checks each header first and then reads columns by name: reordered

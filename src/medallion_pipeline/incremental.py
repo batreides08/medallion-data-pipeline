@@ -12,9 +12,15 @@ valid line leaves Silver for quarantine.
 Late-arriving dimensions are handled too: an order quarantined earlier because its customer was
 unknown, or because one of its lines named an unknown product, is re-evaluated from Bronze once
 that customer or product has arrived, as a full rebuild would do.
+
+Replays are handled the same way: when a batch merged before is delivered again, a record the
+replay no longer contains falls back to its newest version from another batch or leaves Silver,
+and the orders that depended on a customer or product that left are re-evaluated.
 """
 
 import json
+from collections.abc import Callable
+from functools import reduce
 from pathlib import Path
 
 from pyspark.sql import DataFrame, SparkSession
@@ -24,12 +30,13 @@ from medallion_pipeline.config import ENTITIES, LakePaths
 from medallion_pipeline.silver import (
     REJECTION_REASONS,
     SilverTables,
-    clean_customers,
+    Split,
     clean_order_items,
     clean_orders,
-    clean_products,
     keep_latest,
     split_orders_without_valid_items,
+    validate_customers,
+    validate_products,
 )
 from medallion_pipeline.tables import read_table
 
@@ -93,43 +100,105 @@ def late_arriving_orders(
     return by_customer.unionByName(by_product).filter(F.col("order_id").isNotNull()).distinct()
 
 
+def _versions_from_other_batches(
+    bronze: DataFrame, key: str, keys: DataFrame, new_batches: set[str]
+) -> DataFrame:
+    """Bronze rows of ``keys`` delivered outside ``new_batches`` (those are cleaned anyway)."""
+    return bronze.filter(~F.col("_batch_id").isin(*new_batches)).join(
+        keys, F.trim(bronze[key]) == keys[key], "left_semi"
+    )
+
+
+def _merge_dimension(
+    existing: DataFrame,
+    bronze: DataFrame,
+    new_batches: set[str],
+    key: str,
+    validate: Callable[[DataFrame], Split],
+) -> tuple[DataFrame, DataFrame, DataFrame]:
+    """Merge one dimension; returns its Silver rows, new rejected rows and keys that vanished.
+
+    A key whose Silver row came from a replayed batch may be missing from the replay, so that
+    row is dropped and every version of the key delivered in other batches competes again with
+    the new rows, as in a full rebuild. Only the valid rows of those other batches are used:
+    their rejected rows are already in quarantine.
+    """
+    replayed = existing.filter(F.col("_batch_id").isin(*new_batches))
+    replayed_keys = replayed.select(key).distinct()
+    new = validate(bronze.filter(F.col("_batch_id").isin(*new_batches)))
+    refill = validate(_versions_from_other_batches(bronze, key, replayed_keys, new_batches)).valid
+    merged = keep_latest(
+        existing.join(replayed_keys, key, "left_anti").unionByName(new.valid).unionByName(refill),
+        key,
+        F.col("updated_at").desc(),
+        F.col("_ingested_at").desc(),
+    )
+    vanished = replayed_keys.join(merged.select(key), key, "left_anti")
+    return merged, new.rejected, vanished
+
+
+def orders_to_reevaluate(
+    existing: SilverTables,
+    customers: DataFrame,
+    products: DataFrame,
+    vanished_customers: DataFrame,
+    vanished_products: DataFrame,
+    new_batches: set[str],
+) -> DataFrame:
+    """Order IDs whose Silver or quarantine outcome may change beyond the new rows themselves.
+
+    - Late-arriving dimensions (:func:`late_arriving_orders`).
+    - Orders with a Silver or quarantine row from a replayed batch: the replay may no longer
+      contain them, so an older version, or none, must win as in a full rebuild.
+    - Orders that point to a customer, or have a line that points to a product, which left Silver
+      because the replay of its batch no longer contains it.
+    """
+    replayed = F.col("_batch_id").isin(*new_batches)
+    candidates = [
+        late_arriving_orders(existing.quarantine, customers, products),
+        existing.orders.filter(replayed).select("order_id"),
+        existing.quarantine["orders"].filter(replayed).select("order_id"),
+        existing.orders.join(vanished_customers, "customer_id", "left_semi").select("order_id"),
+        existing.order_items.join(vanished_products, "product_id", "left_semi").select("order_id"),
+    ]
+    ids = reduce(DataFrame.unionByName, candidates)
+    return ids.filter(F.col("order_id").isNotNull()).distinct()
+
+
 def merge_silver(
     existing: SilverTables, bronze: dict[str, DataFrame], new_batches: set[str]
 ) -> SilverTables:
-    """Clean the Bronze rows of ``new_batches`` and merge them into ``existing``."""
+    """Clean the Bronze rows of ``new_batches`` and merge them into ``existing``.
+
+    ``new_batches`` may include batches merged before (a replay). Their earlier rows are then
+    replaced by the replay, and a record the replay no longer contains falls back to its newest
+    version in other batches, or leaves Silver, exactly as a full rebuild would decide.
+    """
     delta = {name: df.filter(F.col("_batch_id").isin(*new_batches)) for name, df in bronze.items()}
 
-    customers_new = clean_customers(delta["customers"])
-    products_new = clean_products(delta["products"])
-    customers = keep_latest(
-        existing.customers.unionByName(customers_new.valid),
-        "customer_id",
-        F.col("updated_at").desc(),
-        F.col("_ingested_at").desc(),
+    customers, customers_rejected, vanished_customers = _merge_dimension(
+        existing.customers, bronze["customers"], new_batches, "customer_id", validate_customers
     )
-    products = keep_latest(
-        existing.products.unionByName(products_new.valid),
-        "product_id",
-        F.col("updated_at").desc(),
-        F.col("_ingested_at").desc(),
+    products, products_rejected, vanished_products = _merge_dimension(
+        existing.products, bronze["products"], new_batches, "product_id", validate_products
     )
 
-    # Every Bronze version of a late-arriving order is cleaned again, so the newest one wins
+    # Every Bronze version of an order to re-evaluate is cleaned again, so the newest one wins
     # exactly as in a full rebuild. Their earlier Silver rows and quarantine rows are replaced.
-    late = late_arriving_orders(existing.quarantine, customers, products)
-    late_bronze = (
-        bronze["orders"]
-        .filter(~F.col("_batch_id").isin(*new_batches))
-        .join(late, F.trim(bronze["orders"]["order_id"]) == late["order_id"], "left_semi")
+    reevaluate = orders_to_reevaluate(
+        existing, customers, products, vanished_customers, vanished_products, new_batches
+    )
+    reevaluate_bronze = _versions_from_other_batches(
+        bronze["orders"], "order_id", reevaluate, new_batches
     )
 
-    orders_new = clean_orders(delta["orders"].unionByName(late_bronze), customers)
+    orders_new = clean_orders(delta["orders"].unionByName(reevaluate_bronze), customers)
     items_new = clean_order_items(orders_new.valid, products)
     emptied_new = split_orders_without_valid_items(orders_new.valid, items_new.valid).rejected
     # An emptied order still competes for "newest version" like a full rebuild does: when it
     # wins, the order leaves Silver instead of falling back to an older version.
     orders = keep_latest(
-        existing.orders.join(late, "order_id", "left_anti").unionByName(
+        existing.orders.join(reevaluate, "order_id", "left_anti").unionByName(
             orders_new.valid.drop("items")
         ),
         "order_id",
@@ -142,13 +211,13 @@ def merge_silver(
     redelivered = orders_new.valid.select("order_id").distinct()
     items = (
         existing.order_items.join(redelivered, "order_id", "left_anti")
-        .join(late, "order_id", "left_anti")
+        .join(reevaluate, "order_id", "left_anti")
         .unionByName(items_new.valid)
     )
 
     rejected_new = {
-        "customers": customers_new.rejected,
-        "products": products_new.rejected,
+        "customers": customers_rejected,
+        "products": products_rejected,
         "orders": orders_new.rejected.unionByName(emptied_new, allowMissingColumns=True),
         "order_items": items_new.rejected,
     }
@@ -159,7 +228,7 @@ def merge_silver(
         for name in ENTITIES
     }
     for name in ("orders", "order_items"):
-        kept[name] = kept[name].join(late, "order_id", "left_anti")
+        kept[name] = kept[name].join(reevaluate, "order_id", "left_anti")
     quarantine = {name: kept[name].unionByName(rejected_new[name]) for name in ENTITIES}
     return SilverTables(
         customers=customers,

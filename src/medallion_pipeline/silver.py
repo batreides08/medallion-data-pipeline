@@ -97,7 +97,8 @@ def clean_customers(bronze: DataFrame) -> Split:
     return Split(latest, split.rejected)
 
 
-def clean_products(bronze: DataFrame) -> Split:
+def validate_products(bronze: DataFrame) -> Split:
+    """Type and validate product rows, keeping every version (no deduplication)."""
     typed = bronze.select(
         F.trim("product_id").alias("product_id"),
         F.trim("name").alias("name"),
@@ -114,6 +115,11 @@ def clean_products(bronze: DataFrame) -> Split:
             "updated_at_parsable": F.col("updated_at").isNotNull(),
         },
     )
+    return split
+
+
+def clean_products(bronze: DataFrame) -> Split:
+    split = validate_products(bronze)
     latest = keep_latest(
         split.valid, "product_id", F.col("updated_at").desc(), F.col("_ingested_at").desc()
     )

@@ -94,7 +94,14 @@ newest valid version wins, as in a full rebuild. An order whose dimension is sti
 quarantine and is checked again on the next run. Tests compare the merged result with a full
 rebuild for a late customer, a late product and a late customer that makes a newer version win.
 
-Known limit: a record that disappears from a replayed batch stays in Silver.
+Replays: when a batch merged before is delivered again, its earlier rows are replaced, so a
+record that the replay no longer contains must not survive. A customer or product whose Silver row
+came from the replayed batch is dropped and its versions from other batches compete again with the
+replay, so it falls back to its newest other version or leaves Silver. Orders are re-evaluated from
+every Bronze version when their Silver or quarantine row came from the replayed batch, or when
+their customer or one of their products left Silver this way; an order whose customer left moves
+to quarantine as `known_customer`, as in a full rebuild. A test replays a batch without most of its
+records after a later batch built on them and compares every table with a full rebuild.
 
 A rejected line does not reject its order. The order stays valid and only the line moves to
 quarantine, because the rest of the sale really happened. The exception is an order whose every

@@ -162,6 +162,24 @@ commit per table. If the gate fails, `publish` never runs: live tables, their ve
 watermark stay as they were. Earlier versions are read with `versionAsOf`
 (`tables.read_table(..., version=n)`).
 
+Each table is one atomic Delta commit, but a run publishes about a dozen tables, so `publish.py`
+makes the whole set all or nothing:
+
+1. Before the first copy, a journal (`state/publish_journal.json`, written to a temporary file and
+   renamed) records the live version of every table about to change, or `null` for a table that
+   does not exist yet.
+2. Every candidate table is copied over its live table.
+3. The journal is deleted, then the watermark is written.
+
+A journal that is still present means a publish stopped between steps 1 and 3. `recover_publish`
+then runs Delta `RESTORE` on each listed table whose version moved, and removes a table that did
+not exist before. It runs at the start of every `run`, before anything reads the live lake, and at
+the start of each publish attempt, so a retried publish records the versions of the last complete
+state, not the half-published ones. `medallion-pipeline recover` runs it on demand, for example
+before reading the lake with another tool. A restore is a new commit, so the versions written by
+the interrupted publish stay readable with `versionAsOf`. A crash after step 3 but before the
+watermark is written only makes the next incremental run repeat the merge.
+
 ### Dashboard
 
 `medallion-pipeline dashboard` reads the Gold marts and renders `dashboard/index.html`: inline CSS
@@ -207,7 +225,8 @@ The report is written first, so a failed run still leaves evidence. The pipeline
 | Gold in `.sql` files | Business logic stays readable by analysts and reviewable on its own | Requires a small templating step for shared constants |
 | Delta Lake for Silver, Quarantine and Gold; Parquet for Bronze | ACID commits, time travel, and overwriting a table that is being read | One extra dependency, pinned to a Spark version it supports; Bronze keeps plain Parquet because it is append-only raw data |
 | VACUUM as its own command with a 168-hour default | Retention is an operational choice, separate from producing data; the default matches Delta's safety check | A window under 168 hours must be requested explicitly with `--allow-short-retention` |
-| Build in a candidate lake, publish after the gate | A failed gate never changes live data | Data is written twice, and a publish is one commit per table, not one for the whole lake |
+| Build in a candidate lake, publish after the gate | A failed gate never changes live data | Data is written twice |
+| Publish journal with rollback, not roll-forward | Restoring the recorded versions needs no candidate data and gives the last state that passed the gate | An interrupted publish is redone from Bronze by the next run instead of being completed |
 | Synthetic data | Reproducible, free of private data, and defects are known exactly | Volumes and distributions are not those of a real business |
 | Generator states expected counts | Tests compare with a source independent of the code under test | The generator has to be kept in sync when defects are added |
 
@@ -215,9 +234,11 @@ The report is written first, so a failed run still leaves evidence. The pipeline
 
 - The trend check needs three earlier passing runs and compares against a median, so a slow drift
   across more than 20 runs becomes the new baseline.
-- Publishing is atomic per table, not across tables: a crash between two tables can leave the live
-  lake with some tables from the new run and some from the old one. The watermark is written last,
-  so the next incremental run repeats the merge.
+- Publishing is all or nothing only for writers that use the journal. Between a crash and the next
+  `run` or `recover`, a reader that opens the live tables directly can still see a mix of old and
+  new tables; Delta has no multi-table transaction to prevent that.
+- Rollback needs the pre-publish versions' data files. Running `vacuum` with a short retention
+  while a journal is present could delete them; `vacuum` should run after `recover`.
 - `VACUUM` is a separate command, not part of `run`: old versions take disk space until it is run
   (for example from the same cron schedule). It only removes data files; the transaction log
   still lists the old versions, and reading one that was vacuumed fails.

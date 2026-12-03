@@ -1,4 +1,4 @@
-"""Command line interface: ``medallion-pipeline generate|run|dashboard|vacuum|history``."""
+"""Command line interface: ``medallion-pipeline generate|run|dashboard|vacuum|history|recover``."""
 
 import argparse
 import logging
@@ -14,6 +14,7 @@ from medallion_pipeline.history import format_history, read_history
 from medallion_pipeline.maintenance import DEFAULT_RETENTION_HOURS, vacuum_lake
 from medallion_pipeline.orchestrator import RetryPolicy
 from medallion_pipeline.pipeline import run_pipeline
+from medallion_pipeline.publish import read_journal, recover_publish
 from medallion_pipeline.quality import DataQualityError
 from medallion_pipeline.spark import create_spark_session
 
@@ -121,6 +122,11 @@ def _build_parser() -> argparse.ArgumentParser:
     history.add_argument(
         "--last", type=_positive_int, default=10, help="number of recent runs (default: 10)"
     )
+
+    recover = commands.add_parser(
+        "recover", help="roll the live tables back if a publish stopped halfway"
+    )
+    recover.add_argument("--data-dir", type=Path, default=Path("data"))
     return parser
 
 
@@ -140,6 +146,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             logging.error("No run history in %s; run the run command first", paths.state)
             return 2
         print(format_history(runs, args.last))
+        return 0
+
+    if args.command == "recover":
+        if read_journal(paths) is None:
+            logging.info("No unfinished publish in %s; nothing to recover", paths.state)
+            return 0
+        spark = create_spark_session()
+        try:
+            rolled_back = recover_publish(spark, paths)
+        finally:
+            spark.stop()
+        logging.info("Rolled back %d tables to their last complete version", len(rolled_back))
         return 0
 
     if args.command == "dashboard":

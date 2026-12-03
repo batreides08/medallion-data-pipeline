@@ -87,6 +87,11 @@ Design decisions and the data model are in [docs/architecture.md](docs/architect
   them in `state/candidate`, runs the quality gate there and only then copies them over the live
   tables, so a failed gate leaves the previously published data untouched. Each commit is a
   numbered version that can be read back (time travel). Bronze stays Parquet.
+- **All-or-nothing publish across tables.** Delta commits one table at a time, so a crash halfway
+  through publishing would leave new Silver next to old Gold. A journal
+  (`state/publish_journal.json`) records each table's version before the first copy and is removed
+  after the last one. If it is still there, the next run (or `medallion-pipeline recover`) restores
+  every table to the recorded version with Delta `RESTORE` before reading the lake.
 - **Table retention (VACUUM).** `medallion-pipeline vacuum` deletes the data files of Delta
   versions older than a retention window (168 hours by default, Delta's own safety limit) and
   logs the files and bytes freed per table. A shorter window needs `--allow-short-retention`,
@@ -153,6 +158,13 @@ medallion-pipeline vacuum --data-dir data
 medallion-pipeline vacuum --data-dir data --retain-hours 0 --allow-short-retention
 ```
 
+If a run was interrupted while publishing, put the live tables back to their last complete state
+(the next `run` also does this on its own):
+
+```bash
+medallion-pipeline recover --data-dir data
+```
+
 ## Testing
 
 ```bash
@@ -188,6 +200,7 @@ src/medallion_pipeline/
 ├── scd2.py             Customer history (dim_customer) and point-in-time order join
 ├── gold.py             Runs the SQL marts
 ├── tables.py           Delta read/write helpers and table versions
+├── publish.py          All-or-nothing publish with a journal and rollback
 ├── maintenance.py      VACUUM of the published Delta tables
 ├── dashboard.py        Static HTML dashboard over the Gold marts
 ├── sql/gold/           One .sql file per mart
@@ -195,7 +208,7 @@ src/medallion_pipeline/
 ├── history.py          Run history, rejection-rate trend and slow-task detection
 ├── orchestrator.py     Task runner with per-task retries and backoff
 ├── pipeline.py         Defines the layer tasks of one run
-└── cli.py              generate, run, dashboard, vacuum and history commands
+└── cli.py              generate, run, dashboard, vacuum, history and recover commands
 tests/                  Unit and end-to-end tests
 docs/architecture.md    Design decisions and data model
 ```

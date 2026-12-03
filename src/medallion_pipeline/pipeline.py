@@ -30,6 +30,7 @@ from medallion_pipeline.incremental import (
     write_watermark,
 )
 from medallion_pipeline.orchestrator import RetryPolicy, Task, TaskRun, run_tasks
+from medallion_pipeline.publish import publish_candidate, recover_publish
 from medallion_pipeline.quality import (
     CheckResult,
     DataQualityError,
@@ -41,7 +42,7 @@ from medallion_pipeline.quality import (
 )
 from medallion_pipeline.scd2 import build_dim_customer, orders_with_customer_version, write_scd2
 from medallion_pipeline.silver import SilverTables, build_silver, write_silver
-from medallion_pipeline.tables import copy_table, read_table
+from medallion_pipeline.tables import read_table
 
 logger = logging.getLogger(__name__)
 
@@ -151,6 +152,8 @@ def run_pipeline(
     Silver and Gold are first built in a candidate lake (``state/candidate``). Only when the quality
     gate passes does the ``publish`` task copy them over the live Delta tables, so a failed gate
     leaves the previously published data untouched and every earlier version stays queryable.
+    Publishing is all or nothing across tables: a publish that stops halfway is rolled back,
+    either by its own retry or at the start of the next run (see :mod:`medallion_pipeline.publish`).
 
     Each layer (bronze, silver, gold, quality, publish) is a task retried according to
     ``retry_policy``. The report lists every task that ran with its outcome, attempts and duration,
@@ -166,6 +169,9 @@ def run_pipeline(
     batch_id = batch_id or default_batch_id()
     candidate = paths.candidate
     state: dict[str, Any] = {}
+    # An earlier run that stopped while publishing left a mix of old and new tables. Put the
+    # live lake back to its last complete state before anything reads it.
+    recover_publish(spark, paths)
 
     def bronze_task() -> None:
         logger.info("Bronze: ingesting batch %s", batch_id)
@@ -223,15 +229,9 @@ def run_pipeline(
         assert_all_passed(result.checks)
 
     def publish_task() -> None:
-        """Copy the verified candidate tables over the live ones, one Delta commit per table."""
+        """Copy the verified candidate tables over the live ones, all or nothing."""
         logger.info("Publish: replacing live Silver, Quarantine and Gold")
-        for source_root, live_root in (
-            (candidate.silver, paths.silver),
-            (candidate.quarantine, paths.quarantine),
-            (candidate.gold, paths.gold),
-        ):
-            for table in sorted(p for p in source_root.iterdir() if p.is_dir()):
-                copy_table(spark, table, live_root / table.name)
+        publish_candidate(spark, paths, batch_id)
         # Last, so a crash while publishing makes the next incremental run repeat the merge.
         write_watermark(paths, state["all_batches"])
         shutil.rmtree(candidate.root, ignore_errors=True)
